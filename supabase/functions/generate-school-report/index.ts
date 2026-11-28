@@ -414,6 +414,21 @@ Deno.serve(async (request: Request) => {
     clearTimeout(timeout);
   }
   if (!openRouterResponse.ok) {
+    const detail = (await openRouterResponse.text().catch(() => "")).slice(0, 500);
+    console.error("OpenRouter error", openRouterResponse.status, model, detail);
+    const st = openRouterResponse.status;
+    if (st === 401 || st === 403) {
+      return json({ error: "A chave do OpenRouter é inválida ou foi revogada. Atualize OPENROUTER_API_KEY nos segredos." }, 502);
+    }
+    if (st === 402) {
+      return json({ error: "A conta do OpenRouter está sem créditos. Adicione créditos no OpenRouter e tente novamente." }, 502);
+    }
+    if (st === 429) {
+      return json({ error: "Limite de uso do OpenRouter atingido. Aguarde alguns minutos e tente novamente." }, 429);
+    }
+    if (st === 400 || st === 404) {
+      return json({ error: "O modelo de IA configurado não aceitou o pedido. Verifique OPENROUTER_MODEL." }, 502);
+    }
     return json({ error: "A IA não conseguiu gerar o relatório. Tente novamente mais tarde." }, 502);
   }
 
