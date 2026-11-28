@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import * as model from "../src/lib/descartes";
 
 const source = readFileSync(new URL("../supabase/functions/generate-school-report/index.ts", import.meta.url), "utf8")
-  .replace(/^import .*;\n/, "")
+  .replace(/^import[^\r\n]*;\r?\n/, "")
   .split("Deno.serve")[0];
 if (!source) throw new Error("Missing report implementation");
 const js = new Bun.Transpiler({ loader: "ts" }).transformSync(source);
