@@ -249,7 +249,7 @@ Deno.serve(async (request: Request) => {
     Deno.env.get("SUPABASE_PUBLISHABLE_KEY") ?? Deno.env.get("SUPABASE_ANON_KEY");
   const openRouterKey = Deno.env.get("OPENROUTER_API_KEY");
   // Somente modelos gratuitos do OpenRouter (sufixo :free), com reservas automáticas.
-  const FREE_MODELS = ["google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-26b-a4b-it:free"];
+  const FREE_MODELS = ["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free", "nvidia/nemotron-3.5-super-vl:free"];
   const envModel = Deno.env.get("OPENROUTER_MODEL");
   const model = envModel && envModel.endsWith(":free") ? envModel : FREE_MODELS[0];
   const fallbackModels = [model, ...FREE_MODELS.filter((m) => m !== model)].slice(0, 3);
@@ -437,15 +437,25 @@ Deno.serve(async (request: Request) => {
   }
 
   let completion: {
-    choices?: Array<{ message?: { content?: unknown } }>;
+    choices?: Array<{ message?: { content?: unknown; reasoning?: unknown }; finish_reason?: unknown }>;
+    model?: unknown;
   };
   try {
     completion = await openRouterResponse.json();
   } catch {
     return json({ error: "A resposta da IA veio em um formato inválido." }, 502);
   }
-  const content = completion.choices?.[0]?.message?.content;
-  if (typeof content !== "string") {
+  const msg = completion.choices?.[0]?.message;
+  const raw = msg?.content;
+  let content: string | undefined;
+  if (typeof raw === "string" && raw.trim()) content = raw;
+  else if (Array.isArray(raw)) {
+    content = raw.map((p) => (typeof p === "string" ? p : (p as { text?: string })?.text ?? "")).join("");
+  }
+  // Alguns modelos gratuitos colocam a resposta só no campo de raciocínio.
+  if ((!content || !content.includes("{")) && typeof msg?.reasoning === "string") content = msg.reasoning;
+  if (typeof content !== "string" || !content.trim()) {
+    console.error("OpenRouter empty content", completion.model, completion.choices?.[0]?.finish_reason, JSON.stringify(completion).slice(0, 500));
     return json({ error: "A IA não retornou um relatório em texto." }, 502);
   }
 
