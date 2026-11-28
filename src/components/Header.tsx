@@ -11,18 +11,32 @@ export function Header() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
-    });
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setUser(session?.user ?? null);
-    });
-    return () => subscription.unsubscribe();
+    let subscription: { unsubscribe: () => void } | undefined;
+
+    try {
+      const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+        setUser(session?.user ?? null);
+      });
+      subscription = data.subscription;
+
+      void supabase.auth.getSession()
+        .then(({ data: { session } }) => setUser(session?.user ?? null))
+        .catch(() => setUser(null));
+    } catch {
+      setUser(null);
+    }
+
+    return () => subscription?.unsubscribe();
   }, []);
 
   const handleLogout = async () => {
-    await supabase.auth.signOut();
-    navigate({ to: "/" });
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      setUser(null);
+    } finally {
+      navigate({ to: "/" });
+    }
   };
 
   return (
