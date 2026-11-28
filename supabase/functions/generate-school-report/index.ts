@@ -235,6 +235,126 @@ function sampleLabel(year: unknown, grade: unknown, className?: unknown): string
   return parts.join(" • ");
 }
 
+type ModelResult =
+  | { texts: string[]; finishReason: unknown }
+  | { error: string; status: number; fatal: boolean };
+
+async function callModel(
+  key: string,
+  model: string,
+  systemPrompt: string,
+  userPrompt: string,
+  timeoutMs: number,
+): Promise<ModelResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response;
+  try {
+    response = await fetch(OPENROUTER_URL, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + key,
+        "Content-Type": "application/json",
+        "X-Title": "School Insights Hub",
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        max_tokens: 8000,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+      signal: controller.signal,
+    });
+  } catch {
+    return { error: "A IA não respondeu. Tente novamente em alguns instantes.", status: 502, fatal: false };
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).slice(0, 500);
+    console.error("OpenRouter error", response.status, model, detail);
+    const st = response.status;
+    if (st === 401 || st === 403) {
+      return { error: "A chave do OpenRouter é inválida ou foi revogada. Atualize OPENROUTER_API_KEY nos segredos.", status: 502, fatal: true };
+    }
+    if (st === 402) {
+      return { error: "A conta do OpenRouter está sem créditos. Adicione créditos no OpenRouter e tente novamente.", status: 502, fatal: true };
+    }
+    if (st === 429) {
+      return { error: "Limite dos modelos gratuitos do OpenRouter atingido. Aguarde alguns minutos e tente novamente.", status: 429, fatal: false };
+    }
+    return { error: "A IA não conseguiu gerar o relatório. Tente novamente mais tarde.", status: 502, fatal: false };
+  }
+  let completion: {
+    choices?: Array<{ message?: { content?: unknown; reasoning?: unknown }; finish_reason?: unknown }>;
+  };
+  try {
+    completion = await response.json();
+  } catch {
+    return { error: "A resposta da IA veio em um formato inválido.", status: 502, fatal: false };
+  }
+  const choice = completion.choices?.[0];
+  const raw = choice?.message?.content;
+  const texts: string[] = [];
+  if (typeof raw === "string") texts.push(raw);
+  else if (Array.isArray(raw)) {
+    texts.push(raw.map((p) => (typeof p === "string" ? p : (p as { text?: string })?.text ?? "")).join(""));
+  }
+  if (typeof choice?.message?.reasoning === "string") texts.push(choice.message.reasoning);
+  const nonEmpty = texts.filter((t) => t.trim());
+  if (nonEmpty.length === 0) {
+    console.error("OpenRouter empty content", model, choice?.finish_reason, JSON.stringify(completion).slice(0, 500));
+    return { error: "A IA não retornou um relatório em texto.", status: 502, fatal: false };
+  }
+  return { texts: nonEmpty, finishReason: choice?.finish_reason };
+}
+
+function tryParseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    try {
+      // Remove vírgulas sobrando antes de } ou ], comuns em modelos menores.
+      return JSON.parse(text.replace(/,\s*([}\]])/g, "$1"));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function extractGroups(value: unknown): unknown[] | null {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const list = record.groups ?? record.grupos;
+    if (Array.isArray(list)) return list;
+  }
+  return null;
+}
+
+function parseAnalysis(texts: string[]): unknown[] | null {
+  for (const text of texts) {
+    const candidates: string[] = [];
+    const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((m) => m[1]);
+    candidates.push(...fenced, text.trim());
+    const start = text.indexOf("{");
+    const end = text.lastIndexOf("}");
+    if (start >= 0 && end > start) candidates.push(text.slice(start, end + 1));
+    const arrStart = text.indexOf("[");
+    const arrEnd = text.lastIndexOf("]");
+    if (arrStart >= 0 && arrEnd > arrStart) candidates.push(text.slice(arrStart, arrEnd + 1));
+    for (const candidate of candidates) {
+      const groups = extractGroups(tryParseJson(candidate.trim()));
+      if (groups && groups.length > 0) return groups;
+    }
+  }
+  return null;
+}
+
 Deno.serve(async (request: Request) => {
   if (request.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (request.method !== "POST") return json({ error: "Método não permitido." }, 405);
@@ -385,117 +505,65 @@ Deno.serve(async (request: Request) => {
     "Sugira ações pedagógicas gerais, observáveis e proporcionais aos indicadores.",
     "Os eixos e subdimensões variam de 0 a 1; o VDI pode chegar à raiz de 3. Interprete médias agregadas com cautela e não presuma causas.",
     "Se o eixo acadêmico estiver ausente ou com baixa cobertura, informe essa limitação.",
-    "Retorne somente JSON válido com a propriedade groups. Para cada id de entrada, inclua id, summary, findings (até 2 itens) e recommendations (até 2 itens). Preserve exatamente os ids recebidos.",
+    "Retorne somente um objeto JSON válido, sem markdown, sem comentários e sem texto antes ou depois, neste formato: {\"groups\":[{\"id\":\"school\",\"summary\":\"...\",\"findings\":[\"...\"],\"recommendations\":[\"...\"]}]}.",
+    "Inclua um item para cada id recebido, preservando exatamente o id. summary com no máximo 2 frases; findings e recommendations com até 2 frases curtas cada. Use aspas duplas e não use aspas dentro dos textos.",
   ].join(" ");
   const userPrompt = JSON.stringify({ grupos: promptData });
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45_000);
-  let openRouterResponse: Response;
-  try {
-    openRouterResponse = await fetch(OPENROUTER_URL, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer " + openRouterKey,
-        "Content-Type": "application/json",
-        "X-Title": "School Insights Hub",
-      },
-      body: JSON.stringify({
-        model,
-        models: fallbackModels,
-        temperature: 0.2,
-        max_tokens: 6000,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-      signal: controller.signal,
-    });
-  } catch {
-    return json({ error: "A IA não respondeu. Tente novamente em alguns instantes." }, 502);
-  } finally {
-    clearTimeout(timeout);
-  }
-  if (!openRouterResponse.ok) {
-    const detail = (await openRouterResponse.text().catch(() => "")).slice(0, 500);
-    console.error("OpenRouter error", openRouterResponse.status, model, detail);
-    const st = openRouterResponse.status;
-    if (st === 401 || st === 403) {
-      return json({ error: "A chave do OpenRouter é inválida ou foi revogada. Atualize OPENROUTER_API_KEY nos segredos." }, 502);
-    }
-    if (st === 402) {
-      return json({ error: "A conta do OpenRouter está sem créditos. Adicione créditos no OpenRouter e tente novamente." }, 502);
-    }
-    if (st === 429) {
-      return json({ error: "Limite dos modelos gratuitos do OpenRouter atingido. Aguarde alguns minutos e tente novamente." }, 429);
-    }
-    if (st === 400 || st === 404) {
-      return json({ error: "O modelo de IA configurado não aceitou o pedido. Verifique OPENROUTER_MODEL." }, 502);
-    }
-    return json({ error: "A IA não conseguiu gerar o relatório. Tente novamente mais tarde." }, 502);
-  }
-
-  let completion: {
-    choices?: Array<{ message?: { content?: unknown; reasoning?: unknown }; finish_reason?: unknown }>;
-    model?: unknown;
-  };
-  try {
-    completion = await openRouterResponse.json();
-  } catch {
-    return json({ error: "A resposta da IA veio em um formato inválido." }, 502);
-  }
-  const msg = completion.choices?.[0]?.message;
-  const raw = msg?.content;
-  let content: string | undefined;
-  if (typeof raw === "string" && raw.trim()) content = raw;
-  else if (Array.isArray(raw)) {
-    content = raw.map((p) => (typeof p === "string" ? p : (p as { text?: string })?.text ?? "")).join("");
-  }
-  // Alguns modelos gratuitos colocam a resposta só no campo de raciocínio.
-  if ((!content || !content.includes("{")) && typeof msg?.reasoning === "string") content = msg.reasoning;
-  if (typeof content !== "string" || !content.trim()) {
-    console.error("OpenRouter empty content", completion.model, completion.choices?.[0]?.finish_reason, JSON.stringify(completion).slice(0, 500));
-    return json({ error: "A IA não retornou um relatório em texto." }, 502);
-  }
-
-  let parsed: { groups?: unknown };
-  try {
-    const start = content.indexOf("{");
-    const end = content.lastIndexOf("}");
-    if (start < 0 || end < start) throw new Error("invalid json");
-    parsed = JSON.parse(content.slice(start, end + 1));
-  } catch {
-    return json({ error: "A IA retornou uma análise inválida. Tente novamente." }, 502);
-  }
-
-  const returnedGroups = Array.isArray(parsed.groups) ? parsed.groups : [];
   const analyses = new Map<string, { summary: string; findings: string[]; recommendations: string[] }>();
-  for (const item of returnedGroups) {
-    if (!item || typeof item !== "object") continue;
-    const record = item as Record<string, unknown>;
-    const id = safeText(record.id, 80);
-    if (!groups.some((group) => group.id === id)) continue;
-    analyses.set(id, {
-      summary: safeText(record.summary),
-      findings: safeList(record.findings),
-      recommendations: safeList(record.recommendations),
-    });
+  let lastError = "A IA não conseguiu gerar o relatório. Tente novamente mais tarde.";
+  let lastStatus = 502;
+  const deadline = Date.now() + 120_000;
+
+  for (const currentModel of fallbackModels) {
+    const remaining = deadline - Date.now();
+    if (remaining < 10_000) break;
+    const result = await callModel(openRouterKey, currentModel, systemPrompt, userPrompt, Math.min(50_000, remaining));
+    if ("error" in result) {
+      lastError = result.error;
+      lastStatus = result.status;
+      if (result.fatal) return json({ error: result.error }, result.status);
+      continue;
+    }
+    const parsed = parseAnalysis(result.texts);
+    if (!parsed) {
+      console.error("OpenRouter invalid JSON", currentModel, result.finishReason, result.texts.map((t) => t.slice(0, 300)).join(" | "));
+      lastError = "A IA retornou uma análise inválida. Tente novamente.";
+      lastStatus = 502;
+      continue;
+    }
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const record = item as Record<string, unknown>;
+      const id = safeText(record.id, 80);
+      if (!groups.some((group) => group.id === id) || analyses.has(id)) continue;
+      const summary = safeText(record.summary ?? record.resumo);
+      if (!summary) continue;
+      analyses.set(id, {
+        summary,
+        findings: safeList(record.findings ?? record.achados),
+        recommendations: safeList(record.recommendations ?? record.recomendacoes),
+      });
+    }
+    if (analyses.has("school")) break;
+    console.error("OpenRouter missing school section", currentModel, result.finishReason);
+    lastError = "A IA não completou o relatório. Tente novamente.";
   }
 
-  const sections = groups.map((group) => {
-    const analysis = analyses.get(group.id);
-    if (!analysis?.summary) return null;
-    return { ...group, ...analysis };
-  });
-  if (sections.some((section) => section == null)) {
-    return json({ error: "A IA não completou todas as partes do relatório. Tente novamente." }, 502);
-  }
+  if (!analyses.has("school")) return json({ error: lastError }, lastStatus);
+
+  const sections = groups
+    .map((group) => {
+      const analysis = analyses.get(group.id);
+      return analysis ? { ...group, ...analysis } : null;
+    })
+    .filter((section) => section != null);
+  const incomplete = sections.length < groups.length;
 
   return json({
     generatedAt: new Date().toISOString(),
     minimumGroupSize: MIN_GROUP_SIZE,
-    suppressedGroups,
+    suppressedGroups: suppressedGroups || incomplete,
     sections,
   });
 });
