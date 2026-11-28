@@ -248,7 +248,11 @@ Deno.serve(async (request: Request) => {
   const publishableKey =
     Deno.env.get("SUPABASE_PUBLISHABLE_KEY") ?? Deno.env.get("SUPABASE_ANON_KEY");
   const openRouterKey = Deno.env.get("OPENROUTER_API_KEY");
-  const model = Deno.env.get("OPENROUTER_MODEL") ?? "openrouter/auto";
+  // Somente modelos gratuitos do OpenRouter (sufixo :free), com reservas automáticas.
+  const FREE_MODELS = ["google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-26b-a4b-it:free"];
+  const envModel = Deno.env.get("OPENROUTER_MODEL");
+  const model = envModel && envModel.endsWith(":free") ? envModel : FREE_MODELS[0];
+  const fallbackModels = [model, ...FREE_MODELS.filter((m) => m !== model)].slice(0, 3);
 
   if (!supabaseUrl || !publishableKey) {
     return json({ error: "A função não está configurada corretamente." }, 500);
@@ -398,9 +402,9 @@ Deno.serve(async (request: Request) => {
       },
       body: JSON.stringify({
         model,
+        models: fallbackModels,
         temperature: 0.2,
         max_tokens: 6000,
-        response_format: { type: "json_object" },
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: userPrompt },
@@ -424,7 +428,7 @@ Deno.serve(async (request: Request) => {
       return json({ error: "A conta do OpenRouter está sem créditos. Adicione créditos no OpenRouter e tente novamente." }, 502);
     }
     if (st === 429) {
-      return json({ error: "Limite de uso do OpenRouter atingido. Aguarde alguns minutos e tente novamente." }, 429);
+      return json({ error: "Limite dos modelos gratuitos do OpenRouter atingido. Aguarde alguns minutos e tente novamente." }, 429);
     }
     if (st === 400 || st === 404) {
       return json({ error: "O modelo de IA configurado não aceitou o pedido. Verifique OPENROUTER_MODEL." }, 502);
